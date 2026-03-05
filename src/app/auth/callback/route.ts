@@ -1,28 +1,52 @@
-import { NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { NextResponse, NextRequest } from "next/server";
+import { createServerClient, type CookieOptions } from "@supabase/ssr";
 import { createClient as createAdminClient } from "@supabase/supabase-js";
 import { getTopTracks, getTopArtists, getProfile, getPlaylistCount } from "@/lib/spotify/api";
 import { mapSpotifyToBuilding } from "@/lib/spotify/buildingMapper";
 import { estimateListeningHours, calculateXPFromHours } from "@/lib/xpSystem";
 
-export async function GET(request: Request) {
-    const { searchParams, origin } = new URL(request.url);
+function getOrigin(request: NextRequest): string {
+    if (process.env.NEXT_PUBLIC_SITE_URL) return process.env.NEXT_PUBLIC_SITE_URL;
+    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "localhost:3000";
+    const proto = request.headers.get("x-forwarded-proto") ?? "https";
+    return `${proto}://${host}`;
+}
+
+export async function GET(request: NextRequest) {
+    const { searchParams } = new URL(request.url);
     const code = searchParams.get("code");
     const next = searchParams.get("next") ?? "/city";
+    const origin = getOrigin(request);
 
     try {
     if (code) {
-        const supabase = await createClient();
+        const redirectSuccess = NextResponse.redirect(new URL(next, origin));
+
+        const supabase = createServerClient(
+            process.env.NEXT_PUBLIC_SUPABASE_URL!,
+            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+            {
+                cookies: {
+                    getAll() { return request.cookies.getAll(); },
+                    setAll(cookiesToSet: { name: string; value: string; options: CookieOptions }[]) {
+                        cookiesToSet.forEach(({ name, value, options }) => {
+                            redirectSuccess.cookies.set(name, value, options);
+                        });
+                    },
+                },
+            }
+        );
+
         let data;
         let error;
-        
+
         try {
             const result = await supabase.auth.exchangeCodeForSession(code);
             data = result.data;
             error = result.error;
         } catch (exchangeErr) {
             console.error("Error exchanging code for session:", exchangeErr);
-            return NextResponse.redirect(`${origin}/?error=exchange_failed`);
+            return NextResponse.redirect(new URL("/?error=exchange_failed", origin));
         }
 
         if (!error && data?.session) {
@@ -169,16 +193,17 @@ export async function GET(request: Request) {
                 console.error("Error upserting profile:", profileError);
             }
 
-            return NextResponse.redirect(`${origin}${next}`);
+            return redirectSuccess;
         } else if (error) {
             console.error("Auth Exception:", error);
+            return NextResponse.redirect(new URL("/?error=exchange_failed", origin));
         }
     }
 
     // OAuth error — redirect to home
-    return NextResponse.redirect(`${origin}/?error=auth_failed`);
+    return NextResponse.redirect(new URL("/?error=auth_failed", origin));
     } catch (globalErr) {
         console.error("Global error in auth callback:", globalErr);
-        return NextResponse.redirect(`${origin}/?error=server_error`);
+        return NextResponse.redirect(new URL("/?error=server_error", origin));
     }
 }
